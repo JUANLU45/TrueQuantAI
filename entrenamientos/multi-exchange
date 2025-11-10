@@ -1,0 +1,933 @@
+# CONFIGURACIÓN MULTI-EXCHANGE COMPLETA
+
+## SISTEMA DE EXCHANGES PROFESIONAL
+
+Este documento describe la implementación completa del sistema multi-exchange que permite operar simultáneamente en Binance, Bybit (recomendado para crypto) y Alpaca (acciones USA), con switch dinámico entre testnet/paper y live trading desde dashboard UI.
+
+---
+
+## ARQUITECTURA DE CONNECTORS
+
+### Patrón de Diseño: Factory + Base Abstracta
+
+**BaseExchangeConnector** (interfaz común):
+- Garantiza API uniforme para todos los exchanges
+- Abstracta, debe ser implementada por cada connector
+- Define 10 métodos obligatorios
+
+**ExchangeFactory** (creación dinámica):
+- Crea connector según tipo de exchange
+- Registro dinámico de nuevos exchanges
+- Validación de exchanges soportados
+
+**Exchanges Implementados**:
+1. Binance (crypto, máxima liquidez)
+2. Bybit (crypto, recomendado por features avanzados)
+3. Alpaca (acciones USA, regulado SEC)
+
+---
+
+## 1. BINANCE CONNECTOR
+
+### Características Generales
+
+- **Exchange ID**: `binance`
+- **Testnet URL**: https://testnet.binance.vision/
+- **Live URL**: https://api.binance.com
+- **Liquidez**: La mayor del mercado crypto
+- **Fees**: 0.1% por trade (sin VIP)
+- **Símbolos**: BTCUSDT, ETHUSDT, etc. (formato barra)
+
+### Configuración API
+
+**Crear API Keys Testnet**:
+
+1. Ir a https://testnet.binance.vision/
+2. Registrarse con email
+3. Verificar email
+4. Dashboard → API Management
+5. Create New Key:
+   - Name: "Trading Bot Testnet"
+   - Permissions: ✅ Read-Write, ✅ Spot Trading, ❌ Withdrawal
+   - IP Whitelist: Tu IP o 0.0.0.0/0 (solo testnet)
+   - 2FA: Verificar código
+6. Guardar API Key y Secret (solo se muestra una vez)
+
+**Recibir USDT Virtual**:
+- Automático: 10,000 USDT al registrarse
+- Manual: Faucet en https://testnet.binance.vision/faucet
+
+**Crear API Keys LIVE** (después de 6 meses testnet):
+
+1. Ir a https://www.binance.com/
+2. Login cuenta REAL
+3. API Management → Create New Key
+4. Configuración ESTRICTA:
+   - Name: "Trading Bot Production"
+   - Permissions: ✅ Read-Write, ✅ Spot Trading, ❌ Withdrawal (NUNCA)
+   - IP Whitelist: SOLO tu servidor producción (NO 0.0.0.0/0)
+   - Trade Limit: Max $1000 per order (seguridad)
+   - 2FA: OBLIGATORIO
+5. Guardar keys en lugar SEGURO (NO GitHub)
+
+### Test de Conexión
+
+```python
+import asyncio
+from src.connectors.binance_connector import BinanceConnector
+
+async def test_binance():
+    # Testnet
+    connector = BinanceConnector(
+        api_key="TU_API_KEY_TESTNET",
+        secret="TU_SECRET_TESTNET",
+        testnet=True
+    )
+    
+    print("🔍 Probando conexión Binance Testnet...")
+    result = await connector.validate_connection()
+    
+    if result['success']:
+        print("✅ Conexión exitosa!")
+        print(f"Balance: {result['balance']}")
+    else:
+        print(f"❌ Error: {result['error']}")
+    
+    # Probar fetch OHLCV
+    df = await connector.fetch_ohlcv('BTC/USDT', '5m', limit=100)
+    print(f"📊 OHLCV obtenido: {len(df)} candles")
+    print(df.tail())
+
+asyncio.run(test_binance())
+```
+
+**Resultado esperado**:
+```
+🔍 Probando conexión Binance Testnet...
+✅ Conexión exitosa!
+Balance: {'USDT': {'free': 10000.0, 'used': 0.0, 'total': 10000.0}}
+📊 OHLCV obtenido: 100 candles
+```
+
+---
+
+## 2. BYBIT CONNECTOR (RECOMENDADO PARA CRYPTO)
+
+### Características Generales
+
+- **Exchange ID**: `bybit`
+- **Testnet URL**: https://api-testnet.bybit.com
+- **Live URL**: https://api.bybit.com
+- **Ventaja principal**: Contratos perpetuos con alta liquidez
+- **Fees**: 0.075% maker, 0.075% taker (tier 1)
+- **Símbolos**: BTCUSDT, ETHUSDT (formato sin barra)
+
+### Peculiaridades Técnicas de Bybit
+
+**1. Límite 200 candles por request**:
+
+```python
+# PROBLEMA: Bybit solo retorna max 200 candles por request
+# SOLUCIÓN: Batching automático
+
+async def fetch_ohlcv(self, symbol: str, timeframe: str, limit: int = 500):
+    all_ohlcv = []
+    remaining = limit
+    
+    while remaining > 0:
+        batch_size = min(remaining, 200)  # Bybit max = 200
+        ohlcv = await asyncio.to_thread(
+            self.exchange.fetch_ohlcv, 
+            symbol, timeframe, limit=batch_size
+        )
+        all_ohlcv.extend(ohlcv)
+        remaining -= len(ohlcv)
+        
+        if len(ohlcv) < batch_size:
+            break  # No hay más datos
+    
+    return pd.DataFrame(all_ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
+```
+
+**2. Requiere order_link_id único**:
+
+```python
+# PROBLEMA: Bybit requiere order_link_id único por orden
+# SOLUCIÓN: UUID automático
+
+async def create_order(self, symbol: str, order_type: str, side: str, amount: float, price=None):
+    import uuid
+    order_link_id = f"order_{uuid.uuid4().hex[:16]}"
+    
+    params = {
+        'order_link_id': order_link_id,
+        'time_in_force': 'GTC'  # Good Till Cancel
+    }
+    
+    order = await asyncio.to_thread(
+        self.exchange.create_order,
+        symbol, order_type, side, amount, price, params
+    )
+    return order
+```
+
+**3. Requiere recvWindow para evitar timestamp errors**:
+
+```python
+# PROBLEMA: Bybit rechaza requests con timestamp desfasado
+# SOLUCIÓN: recvWindow en configuración
+
+self.exchange = ccxt.bybit({
+    'apiKey': self.api_key,
+    'secret': self.secret,
+    'enableRateLimit': True,
+    'options': {
+        'defaultType': 'linear',  # Bybit linear contracts
+        'recvWindow': 10000,      # ← Ventana de 10 segundos
+    }
+})
+```
+
+### Configuración API
+
+**Crear Cuenta Testnet**:
+
+1. Ir a https://testnet.bybit.com/
+2. Registrarse con email
+3. Verificar email
+4. Recibir USDT virtual automáticamente (10,000 USDT)
+
+**Crear API Keys Testnet**:
+
+1. Login en testnet.bybit.com
+2. Ir a API Management
+3. Click "Create New Key"
+4. Configuración:
+   - Name: "Trading Bot Testnet"
+   - Permissions:
+     - ✅ Read-Write
+     - ✅ Contract Trading
+     - ✅ Spot Trading
+     - ❌ Withdrawal (NO activar)
+   - IP Whitelist: Tu IP o 0.0.0.0/0 (solo testnet)
+   - 2FA: Verificar código
+5. Guardar API Key y Secret (solo se muestra una vez)
+
+Formato keys:
+- API Key: `byt_XXXXXXXXXXXXXXXXXX`
+- Secret Key: `YYYYYYYYYYYYYYYYYY`
+
+**Crear API Keys LIVE** (después de 6 meses testnet):
+
+1. Ir a https://www.bybit.com/
+2. Login cuenta REAL
+3. API Management → Create New Key
+4. Configuración ESTRICTA:
+   - Name: "Trading Bot Production"
+   - Permissions:
+     - ✅ Read-Write
+     - ✅ Contract Trading
+     - ❌ Withdrawal (NUNCA activar)
+   - IP Whitelist: SOLO tu servidor producción
+   - Trade Limit: Max $1000 per order (seguridad)
+   - 2FA: OBLIGATORIO
+5. Guardar keys en lugar SEGURO
+
+### Test de Conexión
+
+```python
+import asyncio
+from src.connectors.bybit_connector import BybitConnector
+
+async def test_bybit():
+    connector = BybitConnector(
+        api_key="TU_API_KEY_TESTNET",
+        secret="TU_SECRET_TESTNET",
+        testnet=True
+    )
+    
+    print("🔍 Probando conexión Bybit Testnet...")
+    result = await connector.validate_connection()
+    
+    if result['success']:
+        print("✅ Conexión exitosa!")
+        print(f"Balance: {result['balance']}")
+    else:
+        print(f"❌ Error: {result['error']}")
+    
+    # Probar fetch OHLCV (automático batching para >200 candles)
+    df = await connector.fetch_ohlcv('BTC/USDT', '5m', limit=500)
+    print(f"📊 OHLCV obtenido: {len(df)} candles")
+    print(df.tail())
+
+asyncio.run(test_bybit())
+```
+
+**Resultado esperado**:
+```
+🔍 Probando conexión Bybit Testnet...
+✅ Conexión exitosa!
+Balance: {'USDT': {'free': 10000.0, 'used': 0.0, 'total': 10000.0}}
+📊 OHLCV obtenido: 500 candles
+```
+
+---
+
+## 3. ALPACA CONNECTOR (ACCIONES USA)
+
+### Características Generales
+
+- **Exchange ID**: `alpaca`
+- **Paper URL**: https://paper-api.alpaca.markets
+- **Live URL**: https://api.alpaca.markets
+- **Mercado**: Acciones NYSE/NASDAQ (AAPL, TSLA, GOOGL, etc.)
+- **Horario**: Solo 9:30-16:00 EST (lunes a viernes)
+- **Capital paper**: $100,000 virtuales automáticos
+- **Fees**: $0 comisiones (sí, cero)
+- **Regulación**: SEC (Securities and Exchange Commission)
+
+### Diferencias vs Crypto
+
+**1. Horario de mercado limitado**:
+
+```python
+# PROBLEMA: NYSE solo opera 9:30-16:00 EST (lunes a viernes)
+# SOLUCIÓN: Verificar horario antes de operar
+
+def is_market_open(self) -> bool:
+    clock = self.api.get_clock()
+    return clock.is_open
+
+def get_market_hours(self) -> Dict:
+    calendar = self.api.get_calendar(start=datetime.now())[0]
+    return {
+        "open": calendar.open,
+        "close": calendar.close,
+        "is_open": self.is_market_open()
+    }
+
+async def create_order(self, symbol, order_type, side, amount, price=None):
+    if not self.is_market_open():
+        raise Exception("⚠️ Mercado cerrado - NYSE opera 9:30-16:00 EST")
+    
+    # Continuar con orden...
+```
+
+**2. Símbolos sin barra**:
+
+```python
+# Crypto: BTC/USDT, ETH/USDT (con barra)
+# Alpaca: AAPL, TSLA, GOOGL (sin barra)
+
+# Correcto:
+df = await connector.fetch_ohlcv('AAPL', '5m', limit=50)
+
+# Incorrecto:
+df = await connector.fetch_ohlcv('AAPL/USD', '5m', limit=50)  # ❌ Error
+```
+
+**3. Timeframes diferentes**:
+
+```python
+# Conversión de timeframes
+tf_map = {
+    '1m': '1Min',
+    '5m': '5Min',
+    '15m': '15Min',
+    '1h': '1Hour',
+    '1d': '1Day'
+}
+
+# Usuario pide '5m' → Se convierte a '5Min' para Alpaca
+alpaca_tf = tf_map.get(timeframe, '5Min')
+```
+
+### Configuración API
+
+**Crear Cuenta Paper Trading**:
+
+1. Ir a https://alpaca.markets/
+2. Click "Start Paper Trading" (GRATIS, no requiere tarjeta)
+3. Registrarse con email
+4. Verificar cuenta
+5. Recibir $100,000 virtual automáticamente
+
+**Obtener API Keys Paper**:
+
+1. Login en https://app.alpaca.markets/
+2. Ir a Dashboard → Your API Keys
+3. Click "Regenerate" o "View"
+4. Copiar:
+   - API Key ID: `PKXXXXXXXXXXXXXXXXXX`
+   - Secret Key: `YYYYYYYYYYYYYYYYYYYYYY`
+5. URLs:
+   - Paper Trading: https://paper-api.alpaca.markets
+   - Live Trading: https://api.alpaca.markets
+
+**Crear Cuenta LIVE** (después de validación):
+
+⚠️ **REQUISITOS ALPACA LIVE**:
+- Residencia USA o cuenta internacional
+- SSN (Social Security Number) o Tax ID
+- Verificación identidad (KYC - Know Your Customer)
+- Funding inicial ($500-$25,000 según tipo cuenta)
+- Aprobación (1-3 días)
+
+**PROCESO**:
+1. Upgrade a "Live Trading" en dashboard
+2. Completar formulario W-8BEN (internacional) o W-9 (USA)
+3. Upload ID/pasaporte
+4. Transferir fondos (ACH, wire transfer)
+5. Esperar aprobación
+6. Obtener API keys LIVE (diferentes a paper)
+
+### Test de Conexión
+
+```python
+import asyncio
+from src.connectors.alpaca_connector import AlpacaConnector
+
+async def test_alpaca():
+    connector = AlpacaConnector(
+        api_key="TU_API_KEY_PAPER",
+        secret="TU_SECRET_PAPER",
+        paper=True
+    )
+    
+    print("🔍 Probando conexión Alpaca Paper...")
+    result = await connector.validate_connection()
+    
+    if result['success']:
+        print("✅ Conexión exitosa!")
+        print(f"Balance: ${result['balance']['portfolio_value']}")
+    else:
+        print(f"❌ Error: {result['error']}")
+    
+    # Verificar horario mercado
+    market_hours = connector.get_market_hours()
+    print(f"📅 Mercado abierto: {market_hours['is_open']}")
+    print(f"⏰ Horario: {market_hours['open']} - {market_hours['close']}")
+    
+    # Probar fetch acciones (solo si mercado abierto)
+    if market_hours['is_open']:
+        df = await connector.fetch_ohlcv('AAPL', '5m', limit=50)
+        print(f"📊 AAPL data: {len(df)} candles")
+        print(df.tail())
+    else:
+        print("⚠️ Mercado cerrado, no se puede obtener datos en vivo")
+
+asyncio.run(test_alpaca())
+```
+
+**Resultado esperado (mercado abierto)**:
+```
+🔍 Probando conexión Alpaca Paper...
+✅ Conexión exitosa!
+Balance: $100000.0
+📅 Mercado abierto: True
+⏰ Horario: 09:30:00 - 16:00:00
+📊 AAPL data: 50 candles
+```
+
+**Resultado esperado (mercado cerrado)**:
+```
+🔍 Probando conexión Alpaca Paper...
+✅ Conexión exitosa!
+Balance: $100000.0
+📅 Mercado abierto: False
+⏰ Horario: 09:30:00 - 16:00:00
+⚠️ Mercado cerrado, no se puede obtener datos en vivo
+```
+
+---
+
+## 4. VARIABLES DE ENTORNO CENTRALIZADAS
+
+### Template .env Completo
+
+**`.env.local`** (TESTNET - 6 meses de testing):
+
+```bash
+# ===== ENVIRONMENT =====
+ENVIRONMENT=local
+TRADING_MODE=testnet
+LOG_LEVEL=DEBUG
+
+# ===== DATABASE =====
+DATABASE_URL=postgresql://trader:trader123@localhost:5432/trading_db
+REDIS_URL=redis://localhost:6379/0
+
+# ===== BINANCE TESTNET =====
+BINANCE_API_KEY=TU_BINANCE_TESTNET_KEY_AQUI
+BINANCE_SECRET=TU_BINANCE_TESTNET_SECRET_AQUI
+BINANCE_TESTNET=true
+BINANCE_ENABLED=true
+
+# ===== BYBIT TESTNET (TU FAVORITO) =====
+BYBIT_API_KEY=TU_BYBIT_TESTNET_KEY_AQUI
+BYBIT_SECRET=TU_BYBIT_TESTNET_SECRET_AQUI
+BYBIT_TESTNET=true
+BYBIT_ENABLED=true
+
+# ===== ALPACA PAPER (ACCIONES) =====
+ALPACA_API_KEY=TU_ALPACA_PAPER_KEY_AQUI
+ALPACA_SECRET=TU_ALPACA_PAPER_SECRET_AQUI
+ALPACA_PAPER=true
+ALPACA_ENABLED=false  # Desactivar hasta que quieras operar acciones
+
+# ===== TRADING CONFIG =====
+INITIAL_CAPITAL=10000
+USE_REAL_MONEY=false
+MAX_POSITIONS=5
+MAX_TRADES_PER_DAY=50
+
+# ===== RL AGENT =====
+RL_ALGORITHM=sac
+RL_DEVICE=cuda
+RL_ONLINE_LEARNING=true
+RL_RETRAIN_EVERY=200
+RL_LEARNING_TIMESTEPS=150000
+RL_N_ENVS=8
+
+# ===== RISK MANAGEMENT =====
+RISK_MAX_POSITION_SIZE=0.02
+RISK_MAX_DAILY_LOSS=0.05
+RISK_MAX_DRAWDOWN=0.15
+RISK_MAX_LEVERAGE=3.0
+
+# ===== MONITORING (DESACTIVADO EN LOCAL) =====
+ENABLE_TELEGRAM_ALERTS=false
+TELEGRAM_BOT_TOKEN=
+TELEGRAM_CHAT_ID=
+ENABLE_EMAIL_ALERTS=false
+EMAIL_FROM=
+
+# ===== SECURITY =====
+JWT_SECRET=tu_secret_super_secreto_aqui_cambiar
+JWT_ALGORITHM=HS256
+ACCESS_TOKEN_EXPIRE=30
+ENCRYPTION_KEY=tu_encryption_key_fernet_aqui
+```
+
+**`.env.production`** (LIVE - DESPUÉS DE 6 MESES):
+
+```bash
+# ===== ENVIRONMENT =====
+ENVIRONMENT=production
+TRADING_MODE=live
+LOG_LEVEL=INFO
+
+# ===== DATABASE (PRODUCCIÓN) =====
+DATABASE_URL=postgresql://user:password@production-db.com:5432/trading_prod
+REDIS_URL=redis://production-redis.com:6379/0
+
+# ===== BINANCE LIVE =====
+BINANCE_API_KEY=TU_BINANCE_LIVE_KEY_SUPER_SECRETO
+BINANCE_SECRET=TU_BINANCE_LIVE_SECRET_SUPER_SECRETO
+BINANCE_TESTNET=false
+BINANCE_ENABLED=true
+
+# ===== BYBIT LIVE =====
+BYBIT_API_KEY=TU_BYBIT_LIVE_KEY_SUPER_SECRETO
+BYBIT_SECRET=TU_BYBIT_LIVE_SECRET_SUPER_SECRETO
+BYBIT_TESTNET=false
+BYBIT_ENABLED=true
+
+# ===== ALPACA LIVE =====
+ALPACA_API_KEY=TU_ALPACA_LIVE_KEY_SUPER_SECRETO
+ALPACA_SECRET=TU_ALPACA_LIVE_SECRET_SUPER_SECRETO
+ALPACA_PAPER=false
+ALPACA_ENABLED=true
+
+# ===== TRADING CONFIG =====
+INITIAL_CAPITAL=5000
+USE_REAL_MONEY=true
+MAX_POSITIONS=3
+MAX_TRADES_PER_DAY=20
+
+# ===== RL AGENT (MISMO QUE TESTNET) =====
+RL_ALGORITHM=sac
+RL_DEVICE=cuda
+RL_ONLINE_LEARNING=true
+RL_RETRAIN_EVERY=200
+RL_LEARNING_TIMESTEPS=150000
+RL_N_ENVS=8
+
+# ===== RISK MANAGEMENT (MÁS CONSERVADOR) =====
+RISK_MAX_POSITION_SIZE=0.015
+RISK_MAX_DAILY_LOSS=0.03
+RISK_MAX_DRAWDOWN=0.12
+RISK_MAX_LEVERAGE=2.0
+
+# ===== MONITORING (ACTIVADO) =====
+ENABLE_TELEGRAM_ALERTS=true
+TELEGRAM_BOT_TOKEN=tu_bot_token_telegram
+TELEGRAM_CHAT_ID=tu_chat_id
+ENABLE_EMAIL_ALERTS=true
+EMAIL_SMTP_HOST=smtp.gmail.com
+EMAIL_SMTP_PORT=587
+EMAIL_FROM=alerts@brujalacripto.com
+EMAIL_PASSWORD=tu_password_app
+
+# ===== SECURITY =====
+JWT_SECRET=SECRET_PRODUCTION_SUPER_COMPLEJO_CAMBIAR
+JWT_ALGORITHM=HS256
+ACCESS_TOKEN_EXPIRE=30
+ENCRYPTION_KEY=FERNET_KEY_PRODUCTION_CAMBIAR
+```
+
+### Settings.py con Validación
+
+```python
+from pydantic_settings import BaseSettings
+from typing import Literal
+
+class Settings(BaseSettings):
+    # ===== ENVIRONMENT =====
+    ENVIRONMENT: Literal['local', 'production'] = 'local'
+    TRADING_MODE: Literal['testnet', 'paper', 'live'] = 'testnet'
+    LOG_LEVEL: Literal['DEBUG', 'INFO', 'WARNING', 'ERROR'] = 'INFO'
+    
+    # ===== EXCHANGES =====
+    BINANCE_API_KEY: str = ""
+    BINANCE_SECRET: str = ""
+    BINANCE_TESTNET: bool = True
+    BINANCE_ENABLED: bool = False
+    
+    BYBIT_API_KEY: str = ""
+    BYBIT_SECRET: str = ""
+    BYBIT_TESTNET: bool = True
+    BYBIT_ENABLED: bool = False
+    
+    ALPACA_API_KEY: str = ""
+    ALPACA_SECRET: str = ""
+    ALPACA_PAPER: bool = True
+    ALPACA_ENABLED: bool = False
+    
+    # ===== TRADING =====
+    INITIAL_CAPITAL: float = 10000
+    USE_REAL_MONEY: bool = False
+    
+    # ===== RL AGENT =====
+    RL_ALGORITHM: Literal['ppo', 'sac', 'td3'] = 'sac'
+    RL_DEVICE: Literal['cpu', 'cuda'] = 'cuda'
+    RL_ONLINE_LEARNING: bool = True
+    RL_RETRAIN_EVERY: int = 200
+    
+    class Config:
+        env_file = ".env"
+        case_sensitive = True
+
+settings = Settings()
+
+def validate_settings():
+    """Valida configuración al inicio"""
+    if settings.TRADING_MODE == 'live' and settings.USE_REAL_MONEY:
+        if not settings.BINANCE_API_KEY and not settings.BYBIT_API_KEY and not settings.ALPACA_API_KEY:
+            raise ValueError("⚠️ LIVE mode requiere al menos 1 exchange configurado")
+    
+    if settings.RL_DEVICE == 'cuda':
+        import torch
+        if not torch.cuda.is_available():
+            print("⚠️ CUDA no disponible, usando CPU")
+            settings.RL_DEVICE = 'cpu'
+    
+    print(f"✅ Config validada: {settings.ENVIRONMENT} / {settings.TRADING_MODE}")
+
+validate_settings()
+```
+
+---
+
+## 5. DASHBOARD DE ADMINISTRACIÓN UI
+
+### Panel de Control Completo
+
+**Funcionalidades**:
+- Switch global Testnet/Live desde UI
+- Configuración API keys por exchange
+- Test de conexión en tiempo real
+- Activar/Desactivar exchanges
+- Control Start/Stop del bot
+- Indicador estado en vivo
+- Configuración capital inicial
+- Switch "Usar dinero real"
+
+### API Endpoints del Dashboard
+
+**Configuración y Control**:
+
+1. **POST `/api/admin/mode/update`** - Cambiar modo testnet/live
+   ```json
+   {
+     "mode": "testnet" | "live"
+   }
+   ```
+
+2. **POST `/api/admin/exchange/configure`** - Guardar config exchange
+   ```json
+   {
+     "exchange": "binance" | "bybit" | "alpaca",
+     "api_key": "string",
+     "secret": "string",
+     "enabled": boolean
+   }
+   ```
+
+3. **GET `/api/admin/exchange/test/{exchange}`** - Test conexión
+   ```json
+   Response:
+   {
+     "success": true,
+     "exchange": "bybit",
+     "testnet": true,
+     "balance": {"USDT": {"total": 10000.0}}
+   }
+   ```
+
+4. **POST `/api/bot/start`** - Iniciar bot
+   ```json
+   Response: {"status": "started", "timestamp": "2025-10-30T10:30:00"}
+   ```
+
+5. **POST `/api/bot/stop`** - Detener bot
+   ```json
+   Response: {"status": "stopped", "timestamp": "2025-10-30T10:35:00"}
+   ```
+
+6. **GET `/api/admin/config`** - Cargar configuración actual
+   ```json
+   Response:
+   {
+     "trading_mode": "testnet",
+     "initial_capital": 10000,
+     "use_real_money": false,
+     "bot_running": true,
+     "exchanges": {
+       "binance": {"enabled": true, "testnet": true},
+       "bybit": {"enabled": true, "testnet": true},
+       "alpaca": {"enabled": false, "paper": true}
+     }
+   }
+   ```
+
+### JavaScript Dashboard
+
+```javascript
+// Switch Trading Mode
+async function updateTradingMode() {
+    const mode = document.getElementById('trading-mode').value;
+    
+    if (mode === 'live') {
+        const confirm = window.confirm(
+            '⚠️⚠️⚠️ ADVERTENCIA CRÍTICA ⚠️⚠️⚠️\n\n' +
+            'Estás a punto de activar el modo LIVE con DINERO REAL.\n\n' +
+            '¿Estás 100% SEGURO de continuar?'
+        );
+        if (!confirm) return;
+    }
+    
+    const response = await fetch(`${API_URL}/admin/mode/update`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({mode: mode})
+    });
+    
+    if (response.ok) {
+        showAlert(`✅ Modo cambiado a: ${mode}`, 'success');
+        setTimeout(() => location.reload(), 1500);
+    }
+}
+
+// Save Exchange Config
+async function saveExchangeConfig(exchange) {
+    const apiKey = document.getElementById(`${exchange}-api-key`).value;
+    const secret = document.getElementById(`${exchange}-secret`).value;
+    const enabled = document.getElementById(`${exchange}-enabled`).checked;
+    
+    if (!apiKey || !secret) {
+        showAlert('⚠️ Por favor ingresa API Key y Secret', 'error');
+        return;
+    }
+    
+    const response = await fetch(`${API_URL}/admin/exchange/configure`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+            exchange: exchange,
+            api_key: apiKey,
+            secret: secret,
+            enabled: enabled
+        })
+    });
+    
+    if (response.ok) {
+        showAlert(`✅ ${exchange.toUpperCase()} configurado correctamente`, 'success');
+        // Limpiar inputs por seguridad
+        document.getElementById(`${exchange}-api-key`).value = '';
+        document.getElementById(`${exchange}-secret`).value = '';
+    }
+}
+
+// Test Connection
+async function testConnection(exchange) {
+    showAlert(`🔍 Probando conexión a ${exchange.toUpperCase()}...`, 'success');
+    
+    const response = await fetch(`${API_URL}/admin/exchange/test/${exchange}`);
+    const data = await response.json();
+    
+    if (data.success) {
+        showAlert(
+            `✅ Conexión exitosa a ${exchange.toUpperCase()}\n` +
+            `Balance: $${data.balance.total || data.balance.portfolio_value || 0}`,
+            'success'
+        );
+    } else {
+        showAlert(`❌ Error: ${data.error}`, 'error');
+    }
+}
+
+// Start/Stop Bot
+async function startBot() {
+    if (!confirm('¿Iniciar Trading Bot?')) return;
+    
+    const response = await fetch(`${API_URL}/bot/start`, {method: 'POST'});
+    
+    if (response.ok) {
+        document.getElementById('bot-status-text').textContent = '🟢 Bot Operando';
+        showAlert('✅ Bot iniciado correctamente', 'success');
+    }
+}
+
+async function stopBot() {
+    if (!confirm('¿Detener Trading Bot?')) return;
+    
+    const response = await fetch(`${API_URL}/bot/stop`, {method: 'POST'});
+    
+    if (response.ok) {
+        document.getElementById('bot-status-text').textContent = '⚫ Bot Detenido';
+        showAlert('✅ Bot detenido correctamente', 'success');
+    }
+}
+```
+
+---
+
+## 6. TESTING Y VALIDACIÓN
+
+### Checklist de Validación Exchanges
+
+**BINANCE TESTNET**:
+- [ ] API keys creadas correctamente
+- [ ] Conexión exitosa desde código
+- [ ] OHLCV fetch funciona
+- [ ] Balance muestra 10,000 USDT
+- [ ] Order creation funciona
+- [ ] Dashboard muestra conexión OK
+
+**BYBIT TESTNET**:
+- [ ] API keys creadas correctamente
+- [ ] Conexión exitosa
+- [ ] OHLCV fetch (límite 200 respetado, batching funciona)
+- [ ] Balance muestra 10,000 USDT
+- [ ] Order con order_link_id funciona
+- [ ] Dashboard muestra conexión OK
+
+**ALPACA PAPER**:
+- [ ] API keys obtenidas
+- [ ] Conexión exitosa
+- [ ] Market hours verificado
+- [ ] OHLCV acciones funciona (AAPL, TSLA, etc)
+- [ ] Balance muestra $100,000
+- [ ] Order solo cuando mercado abierto
+- [ ] Dashboard muestra conexión OK
+
+**DASHBOARD UI**:
+- [ ] Panel admin carga correctamente
+- [ ] Switch testnet/live funciona
+- [ ] Configuración exchanges desde UI
+- [ ] Test connection muestra resultados
+- [ ] Start/Stop bot funciona
+- [ ] Alertas visuales funcionan
+- [ ] Mobile responsive
+
+---
+
+## 7. GUÍA DE USO RÁPIDA
+
+### Workflow Diario
+
+**DÍA 1-7 (Setup Inicial)**:
+1. Obtener API keys testnet (Binance, Bybit)
+2. Configurar .env.local
+3. Configurar exchanges desde dashboard UI
+4. Probar conexiones (botón "Probar")
+5. Entrenar modelo SAC (primera vez, 45-90 min)
+6. Iniciar bot en testnet
+7. Monitorear primeras 24h
+
+**SEMANA 2-4 (Validación)**:
+1. Revisar métricas diarias
+2. Ajustar parámetros si necesario
+3. Ver aprendizaje online del modelo
+4. Validar que no haya errores
+
+**MES 2-6 (Operación Estable)**:
+1. Bot opera automáticamente
+2. Revisar dashboard 1-2x al día
+3. Modelo aprende cada 200 trades
+4. Guardar métricas semanales
+
+**MES 7+ (Decisión Producción)**:
+1. Validar métricas finales (Sharpe > 2.0, etc.)
+2. Si OK: Obtener API keys LIVE
+3. Configurar .env.production
+4. Cambiar modo a LIVE desde dashboard
+5. Empezar con capital pequeño ($500-$2000)
+6. Monitoreo 24/7 primeras semanas
+
+---
+
+## 8. SEGURIDAD CRÍTICA
+
+### Reglas de Oro
+
+**🔴 NUNCA NUNCA NUNCA**:
+- Commitear .env con API keys reales a GitHub
+- Compartir API keys en Discord/Telegram
+- Activar permiso "Withdrawal" en exchanges
+- Usar mismo API key para múltiples bots
+- Dejar bot sin supervisión primeras semanas en LIVE
+
+**🟢 SIEMPRE SIEMPRE SIEMPRE**:
+- Usar testnet MÍNIMO 6 meses (NO 1.5 meses)
+- IP Whitelist en producción
+- 2FA activado en exchanges
+- Backup diario de base de datos
+- Monitoreo Telegram/Email
+- Stop loss configurado
+- Empezar LIVE con capital pequeño
+
+---
+
+## RESUMEN EJECUTIVO
+
+Sistema multi-exchange completo con:
+
+1. **3 Exchanges**: Binance (liquidez), Bybit (recomendado), Alpaca (acciones)
+2. **Connectors Profesionales**: BaseExchangeConnector + Factory pattern
+3. **Peculiaridades Manejadas**: Bybit batching, order_link_id, recvWindow; Alpaca horario NYSE
+4. **Configuración Centralizada**: .env.local/.env.production con validación Pydantic
+5. **Dashboard Admin UI**: Switch testnet/live, configuración API keys, test conexión, control bot
+6. **API Endpoints**: 6 endpoints REST para gestión completa
+7. **Testing Exhaustivo**: Checklist validación por exchange
+8. **Seguridad**: Reglas estrictas, IP whitelist, 2FA obligatorio
+9. **Workflow Documentado**: Día 1 hasta producción (mes 7+)
+
+**Estado**: ✅ LISTO PARA IMPLEMENTAR  
+**Nivel**: 🏆 ENTERPRISE  
+**Soporte**: Binance, Bybit, Alpaca (extensible a más)
+
+---
+
+**Keywords**: binance, bybit, alpaca, exchange, connector, api, trading, broker, multi-exchange, testnet, live, paper, production, dashboard, admin, ui, configuration, security, api keys, credentials
